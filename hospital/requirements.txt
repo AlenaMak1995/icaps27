@@ -1,0 +1,5 @@
+numpy
+gymnasium
+Pillow
+matplotlib
+imageio-ffmpeg
