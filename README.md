@@ -122,3 +122,7 @@ q_\varphi(s,a)
 Every run enters a terminal state exactly once, so the sum counts the probability of a compliant run. A threshold $\lambda$ therefore becomes the linear constraint $q_\varphi^\top x\ge\lambda$.
 
 
+
+## Hospital quiet hours
+
+See the [hospital setup](hospital/README.md) for a second bargaining domain.
