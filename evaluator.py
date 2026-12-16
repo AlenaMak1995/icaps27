@@ -18,19 +18,20 @@ def road_norm(no_speeding_probability, clearance_ft):
     return (1.0 - probability, *profiles[clearance_ft])
 
 
-class RoadEvaluator:
-    """Conditional policy optimization on the supplement's two-fleet model."""
+class OccupancyEvaluator:
+    """Two-operator flow LP with a domain-specific norm and hard constraints."""
 
-    def __init__(self, problem):
-        self.problem = problem
-        self.data = problem.lp_data
-        self.tolerance = problem.numerical_tolerance
+    def __init__(self, data, norm_matrix, norm_names, hard_thresholds, cost_names, tolerance):
+        self.data = data
+        self.norm_names = norm_names
+        self.cost_names = cost_names
+        self.tolerance = tolerance
         self.state_count = len(self.data.nonterminal_states)
         self.edge_ids = np.arange(self.data.E)
         self.edge_states = np.array([self.data.state_index[s] for s, _ in self.data.edges])
-        self.norm_matrix = csr_matrix(problem.relaxation.G_relax)
-        self.hard_names = tuple(problem.hard_thresholds)
-        self.hard_minima = np.array([problem.hard_thresholds[name] for name in self.hard_names])
+        self.norm_matrix = csr_matrix(norm_matrix)
+        self.hard_names = tuple(hard_thresholds)
+        self.hard_minima = np.array([hard_thresholds[name] for name in self.hard_names])
         self.hard_matrix = csr_matrix(np.vstack([self.data.q[name] for name in self.hard_names]))
         self.constraint_matrix = vstack([self.norm_matrix, -self.hard_matrix], format="csr")
 
@@ -81,16 +82,6 @@ class RoadEvaluator:
             raise ValueError(f"Policy is missing nonterminal state IDs {missing}.")
         return result
 
-    def _norm_rhs(self, norm):
-        z = np.asarray(norm, dtype=float)
-        caps = self.problem.z_max
-        if z.shape != (4,) or not np.all(np.isfinite(z)) or np.any(z < 0) or np.any(z > caps):
-            raise ValueError("Use four norm slacks within the model's bounds.")
-        profiles = ([0, 0, 0], [caps[1], 0, 0], [caps[1], caps[2], 0])
-        if not any(np.array_equal(z[1:], profile) for profile in profiles):
-            raise ValueError("Use an ordered 4 ft, 3 ft, or 2 ft clearance profile.")
-        return self.problem.relaxation.slack_map @ z - self.problem.relaxation.b_relax
-
     @staticmethod
     def _cap(cap):
         cap = float(cap)
@@ -120,7 +111,7 @@ class RoadEvaluator:
         return occupancy
 
     def _costs(self, occupancy):
-        return dict(zip(("fleet1", "fleet2"), map(float, self.data.C @ occupancy)))
+        return dict(zip(self.cost_names, map(float, self.data.C @ occupancy)))
 
     def _minimum_check(self, probability, minimum):
         return {
@@ -137,7 +128,7 @@ class RoadEvaluator:
             "norm": {
                 name: self._minimum_check(probability, minimum)
                 for name, probability, minimum in zip(
-                    self.problem.relaxation.row_names, -(self.norm_matrix @ occupancy), -norm_rhs
+                    self.norm_names, -(self.norm_matrix @ occupancy), -norm_rhs
                 )
             },
             "hard": {
@@ -161,6 +152,42 @@ class RoadEvaluator:
         feasible = all(row["satisfied"] for group in checks.values() for row in group.values())
         return {"status": "feasible" if feasible else "infeasible", "costs": costs, "checks": checks}
 
+    def _solve_lp(self, objective, norm_rhs, response_map=None):
+        # The joint problem uses x directly. A fixed opponent gives x = M y.
+        inequalities, flow = self.constraint_matrix, self.data.A_flow
+        if response_map is not None:
+            objective = np.asarray(objective @ response_map).ravel()
+            inequalities = inequalities @ response_map
+            flow = flow @ response_map
+        return linprog(
+            objective,
+            A_ub=inequalities,
+            b_ub=np.concatenate((norm_rhs, -self.hard_minima)),
+            A_eq=flow,
+            b_eq=self.data.b_flow,
+            bounds=(0, None),
+            method="highs",
+        )
+
+    def _marginal(self, fleet, occupancy):
+        """Preserve randomization. Complete unreachable states with action ID 0."""
+        offsets = self.action_offsets[fleet]
+        columns = offsets[self.edge_states] + self.edge_actions[fleet]
+        marginal = np.bincount(columns, weights=occupancy, minlength=offsets[-1])
+        return self._normalize_actions(offsets, marginal)
+
+    @staticmethod
+    def _normalize_actions(offsets, marginal):
+        policy = {}
+        for state, (start, stop) in enumerate(zip(offsets[:-1], offsets[1:])):
+            masses = np.maximum(marginal[start:stop], 0.0)
+            mass = masses.sum()
+            policy[state] = (
+                {action: float(weight / mass) for action, weight in enumerate(masses) if weight > 0.0}
+                if mass > 0.0 else {0: 1.0}
+            )
+        return policy
+
     def _best_response(self, fleet, norm, other_policy, cap):
         norm_rhs = self._norm_rhs(norm)
         cap = self._cap(cap)
@@ -171,16 +198,7 @@ class RoadEvaluator:
             (self._edge_probabilities(1 - fleet, fixed), (self.edge_ids, own_action_columns)),
             shape=(self.data.E, int(offsets[-1])),
         )
-        objective = np.asarray(self.data.C[fleet] @ response_map).ravel()
-        result = linprog(
-            objective,
-            A_ub=self.constraint_matrix @ response_map,
-            b_ub=np.concatenate((norm_rhs, -self.hard_minima)),
-            A_eq=self.data.A_flow @ response_map,
-            b_eq=self.data.b_flow,
-            bounds=(0, None),
-            method="highs",
-        )
+        result = self._solve_lp(self.data.C[fleet], norm_rhs, response_map)
         # The cap bounds the objective itself, so a minimum above the cap proves infeasibility.
         if result.status == 2:
             return {"status": "infeasible", "reason": "hard_or_norm_constraints",
@@ -188,14 +206,7 @@ class RoadEvaluator:
         if not result.success:
             raise RuntimeError(f"Best-response LP failed: {result.message}")
 
-        policy = {}
-        for state, (start, stop) in enumerate(zip(offsets[:-1], offsets[1:])):
-            masses = np.maximum(result.x[start:stop], 0.0)
-            mass = masses.sum()
-            policy[state] = (
-                {action: float(weight / mass) for action, weight in enumerate(masses) if weight > 0.0}
-                if mass > 0.0 else {0: 1.0}
-            )
+        policy = self._normalize_actions(offsets, result.x)
         occupancy = self._pair_occupancy(policy, fixed) if fleet == 0 else self._pair_occupancy(fixed, policy)
         minimum_cost = float(self.data.C[fleet] @ occupancy)
         checks = self._constraint_checks(occupancy, norm_rhs)
@@ -203,7 +214,7 @@ class RoadEvaluator:
                 or not all(row["satisfied"] for group in checks.values() for row in group.values())):
             raise RuntimeError("Recovered policy failed to reproduce the best-response LP solution.")
         cap_check = self._cost_check(minimum_cost, cap)
-        checks["cost_caps"] = {f"fleet{fleet + 1}": cap_check}
+        checks["cost_caps"] = {self.cost_names[fleet]: cap_check}
         return {
             "status": "optimal" if cap_check["satisfied"] else "cost_cap_exceeded",
             "minimum_cost": minimum_cost,
@@ -212,9 +223,30 @@ class RoadEvaluator:
         }
 
     def solve_o1(self, norm, x2_hat, alpha1):
-        """Minimize Fleet 1's expected cost under a fixed Fleet 2 policy."""
+        """Minimize operator 1's expected cost under a fixed operator 2 policy."""
         return self._best_response(0, norm, x2_hat, alpha1)
 
     def solve_o2(self, norm, x1_hat, alpha2):
-        """Minimize Fleet 2's expected cost under a fixed Fleet 1 policy."""
+        """Minimize operator 2's expected cost under a fixed operator 1 policy."""
         return self._best_response(1, norm, x1_hat, alpha2)
+
+
+class RoadEvaluator(OccupancyEvaluator):
+    """Conditional policy optimization on the supplement's two-fleet model."""
+
+    def __init__(self, problem):
+        self.problem = problem
+        super().__init__(
+            problem.lp_data, problem.relaxation.G_relax, problem.relaxation.row_names,
+            problem.hard_thresholds, ("fleet1", "fleet2"), problem.numerical_tolerance,
+        )
+
+    def _norm_rhs(self, norm):
+        z = np.asarray(norm, dtype=float)
+        caps = self.problem.z_max
+        if z.shape != (4,) or not np.all(np.isfinite(z)) or np.any(z < 0) or np.any(z > caps):
+            raise ValueError("Use four norm slacks within the model's bounds.")
+        profiles = ([0, 0, 0], [caps[1], 0, 0], [caps[1], caps[2], 0])
+        if not any(np.array_equal(z[1:], profile) for profile in profiles):
+            raise ValueError("Use an ordered 4 ft, 3 ft, or 2 ft clearance profile.")
+        return self.problem.relaxation.slack_map @ z - self.problem.relaxation.b_relax

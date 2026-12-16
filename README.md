@@ -125,4 +125,6 @@ Every run enters a terminal state exactly once, so the sum counts the probabilit
 
 ## Hospital quiet hours
 
-See the [hospital setup](hospital/README.md) for a second bargaining domain.
+The [hospital setup](hospital/README.md) uses the same occupation-measure LP
+for quiet hours, with task-schedule beliefs, private LLM queries and a final
+policy-pair check. Run `python -m hospital.bargaining` for the nine-offer demo.

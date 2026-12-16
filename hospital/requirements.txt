@@ -3,3 +3,4 @@ gymnasium
 Pillow
 matplotlib
 imageio-ffmpeg
+scipy
