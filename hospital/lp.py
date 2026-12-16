@@ -1,5 +1,6 @@
 """Quiet-hours PLTL, expected-cost conjectures and conditional responses."""
 
+from itertools import product
 from math import isfinite
 from numbers import Integral, Real
 
@@ -8,6 +9,9 @@ import numpy as np
 from evaluator import OccupancyEvaluator
 from .hospital_2d import MEANINGS, WardConfig
 from .lp_model import ROLES, WardLPData
+
+
+NORMS = tuple(product(("m2", "m1", "m0"), (1., .9, .75)))
 
 
 def quiet_hours_norm(meaning, theta):

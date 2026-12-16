@@ -62,7 +62,7 @@ class SharedRoomTests(unittest.TestCase):
         self.assertEqual(env.metrics["completed"], 14)
 
     def test_manual_robot_service_cannot_bundle_urgent_or_deferred_care(self):
-        env = HospitalWardEnv("m0")
+        env = HospitalWardEnv("m0", cfg=WardConfig(patients_per_room=2))
         env.reset(seed=0)
         env.set_window((REQUEST_ALL, 0, 0, 0, 0, 0), "robot")
         env.robot = service_point(0)
@@ -79,11 +79,11 @@ class SharedRoomTests(unittest.TestCase):
 
     def test_provider_capabilities_and_batch_costs(self):
         for provider, actor in enumerate(("Robot", "Nurse 1", "Nurse 2")):
-            env = HospitalWardEnv("m0")
+            env = HospitalWardEnv("m0", cfg=WardConfig(patients_per_room=2))
             env.reset(seed=0)
             room = int(provider == 2)
             env.set_window(patient_profiles(env.cfg)[-1], "robot" if not provider else "nurses")
-            env.tasks = [CareTask(k, room, k, 0, 20, owner=provider or 1, patient=room*2)
+            env.tasks = [CareTask(k, room, k, 0, 20, owner=provider or 1, patient=room * env.cfg.patients_per_room)
                          for k in (1, 2, 3)]
             env._complete_room(room, actor)
             self.assertEqual([t.completed_by for t in env.tasks[:2]], [actor, actor])
@@ -113,12 +113,13 @@ class SharedRoomTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             HospitalEvaluator(patient_weights=(1, 2))
         model = HospitalEvaluator(
-            seeds=[8], profiles=[(REQUEST_TIMED, 0, 0, 0, 0, 0)],
+            seeds=[8], cfg=WardConfig(patients_per_room=2), profiles=[(REQUEST_TIMED, 0, 0, 0, 0, 0)],
             patient_weights=(1, 3, 1, 1, 1, 1), unit_weights=(1, 2, 2),
         )
         patient = dict.fromkeys(range(model.state_count), 0)
         unit = dict.fromkeys(range(model.state_count), 1)
         pair = model.evaluate_pair(("m1", 1.), patient, unit, 500, 500)
+        self.assertGreater(pair["agents"]["roommate_wakeups"], 0)
         self.assertAlmostEqual(pair["costs"]["patient"],
                                np.dot(model.patient_weights, pair["agents"]["patient_costs"]))
         self.assertAlmostEqual(pair["costs"]["nurse"],

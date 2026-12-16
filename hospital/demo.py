@@ -79,7 +79,7 @@ def main():
     parser.add_argument("--meaning",choices=("m0","m1","m2"),default="m1")
     parser.add_argument("--theta",type=float,default=1.)
     parser.add_argument("--seed",type=int,default=7)
-    parser.add_argument("--beds", type=int, choices=(1, 2, 3), default=2)
+    parser.add_argument("--beds", type=int, choices=(1, 2, 3), default=WardConfig.patients_per_room)
     parser.add_argument("--scope", choices=("room", "robot"), default="room")
     parser.add_argument("--human",action="store_true",help="Open a live simulation window")
     parser.add_argument("--manual",action="store_true",help="Use keyboard actions in a live window")

@@ -7,8 +7,7 @@ import numpy as np
 
 from .bargaining import BargainingSession
 from .hospital_2d import HospitalWardEnv, dispatch_action, UNIT_ACTIONS
-from .lp import HospitalEvaluator, quiet_hours_norm
-from .quiet_hours import NORMS
+from .lp import NORMS, HospitalEvaluator, quiet_hours_norm
 
 
 class QuietHoursLP(unittest.TestCase):
@@ -114,21 +113,23 @@ class QuietHoursLP(unittest.TestCase):
         self.assertAlmostEqual(plan["objective"], optimum)
 
     def test_role_bound_feedback_and_pair_veto(self):
-        host = BargainingSession(self.model, alpha1=20, alpha2=25)
+        # O2 costs 25.69 against its conjecture and 25.84 in the returned pair.
+        offer = ("m1", .9)
+        host = BargainingSession(self.model, alpha1=20, alpha2=25.75)
         patient, nurse = map(host.private_tool, ("patient", "nurse"))
-        for check, cap in ((patient, 20), (nurse, 25)):
-            feedback = check("m0", 1)
+        for check, cap in ((patient, 20), (nurse, 25.75)):
+            feedback = check(*offer)
             self.assertTrue(feedback["conditional_accept"])
             self.assertEqual(feedback["cap"], cap)
             self.assertEqual(set(feedback), {"conditional_accept", "status", "reason",
                                              "minimum_cost", "cap", "slack", "probability"})
             json.dumps(feedback, allow_nan=False)
             with self.assertRaises(TypeError):
-                check("m0", 1, role="other")
-        final = host.finalize("m0", 1)
+                check(*offer, role="other")
+        final = host.finalize(*offer)
         self.assertFalse(final["accept"])
         self.assertEqual(final["status"], "pair_rejection")
-        self.assertGreater(final["pair"]["costs"]["patient"], 20)
+        self.assertGreater(final["pair"]["costs"]["nurse"], 25.75)
         self.assertEqual(host.finalize("m2", 1)["status"], "conditional_rejection")
 
     def test_asymmetric_views_and_grid(self):
@@ -159,7 +160,9 @@ class QuietHoursLP(unittest.TestCase):
         self.assertEqual(len(agents["unit_costs"]), 3)
         self.assertAlmostEqual(sum(agents["patient_costs"]), pair["costs"]["patient"])
         self.assertAlmostEqual(sum(agents["unit_costs"]), pair["costs"]["nurse"])
-        self.assertGreater(agents["roommate_wakeups"], 0)
+        self.assertGreater(sum(agents["patient_wakeups"]), 0)
+        self.assertEqual(agents["roommate_wakeups"], 0)
+        self.assertFalse(np.any(self.model.data.roommate_wakeups))
 
     def test_invalid_inputs(self):
         for norm in [("m3", 1), ("m2", True), ("m2", float("nan")), ("m0", 1.1)]:

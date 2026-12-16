@@ -23,6 +23,7 @@ KINDS = {1: "routine", 2: "time-sensitive", 3: "urgent"}
 STATION = (2, 6)
 MAX_TASKS = 16
 PATIENT_COUNT = 6
+DEFAULT_PATIENTS_PER_ROOM = 1
 # Patient action for the current window. Urgent calls bypass this choice.
 WAIT_FOR_CARE, REQUEST_TIMED, REQUEST_ALL = range(3)
 UNIT_ACTIONS = ("hold", "robot", "nurses")
@@ -46,7 +47,7 @@ def service_point(room):
     return CENTERS[room], 3 if room < 3 else 9
 
 
-def bed_point(patient, patients_per_room=2):
+def bed_point(patient, patients_per_room=DEFAULT_PATIENTS_PER_ROOM):
     room, slot = divmod(patient, patients_per_room)
     return CENTERS[room] + (1, -1, 0)[slot], 2 if room < 3 else 10
 
@@ -126,7 +127,7 @@ class WardConfig:
     quiet_end: int = 140
     horizon: int = 260
     patient_weight: float = 0.5
-    patients_per_room: int = 2
+    patients_per_room: int = DEFAULT_PATIENTS_PER_ROOM
     quiet_scope: str = "room"
     routine_at_night: tuple = (True, False, True, False, True, False)
     # Sensitivity to a disturbance is independent of whether care is requested.
@@ -697,7 +698,6 @@ def render_snapshot(s):
     for x in range(1, 20):
         for y in range(5, 8):
             d.rectangle(box(x,y,x+1,y+1), outline="#d5dfe8")
-    d.text((ox+3*tile, oy+6*tile+4), "WARD CORRIDOR", font=font(11, True), fill="#a3b2c1")
 
     pending = [task for task in s["tasks"] if task["requested"]]
     for r in rooms:
@@ -810,7 +810,9 @@ def render_snapshot(s):
     d.text((px,479),"OUTCOMES SO FAR",font=font(11,True),fill=muted)
     d.text((px,504),f"Patient cost   {m['patient_cost']:.1f}",font=font(16,True),fill=ink)
     d.text((px,534),f"Nursing cost  {m['nurse_cost']:.1f}",font=font(16,True),fill=ink)
-    d.text((px,565),f"Roommate wakeups   {int(m['roommate_wakeups'])}",font=font(13,True),fill=purple)
+    layout = ("One patient per room" if len(rooms) == PATIENT_COUNT else
+              f"Roommate wakeups   {int(m['roommate_wakeups'])}")
+    d.text((px,565),layout,font=font(13,True),fill=purple)
     d.text((px,590),"Urgent requests: fixed staff response.",font=font(11),fill=muted)
     d.text((px,612),"R routine   T time-sensitive   ! urgent",font=font(10),fill=muted)
 

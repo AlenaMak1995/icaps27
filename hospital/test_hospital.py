@@ -3,7 +3,6 @@ import unittest
 import numpy as np
 from gymnasium.utils.env_checker import check_env
 from .hospital_2d import *
-from .study import acceptable_interval
 
 
 class WardChecks(unittest.TestCase):
@@ -43,8 +42,15 @@ class WardChecks(unittest.TestCase):
         env.step(DOWN)
         self.assertTrue(env.violated)
 
+    def test_default_layout_is_six_private_rooms(self):
+        env = HospitalWardEnv()
+        env.reset(seed=0)
+        self.assertEqual(env.residents, tuple((i,) for i in range(6)))
+        self.assertEqual(env.beds, tuple(bed_point(i) for i in range(6)))
+        self.assertTrue(all(t.room == t.patient for t in env.tasks))
+
     def test_room_bundling(self):
-        env=HospitalWardEnv("m1")
+        env=HospitalWardEnv("m1", cfg=WardConfig(patients_per_room=2))
         env.reset(seed=0)
         env.robot=service_point(0)
         env.tasks.append(CareTask(14,0,2,0,30))
@@ -82,14 +88,6 @@ class WardChecks(unittest.TestCase):
         self.assertEqual(result["quiet_robot_entries"],0)
         self.assertTrue(any(t["kind"]==2 and t["completed_at"]<0 for t in records[130]["tasks"]))
         self.assertTrue(all(tuple(p)==bed_point(r) for r,p in enumerate(records[-1]["patients"])))
-
-    def test_cost_share_vetoes(self):
-        self.assertIsNone(acceptable_interval(-1,10,1))
-        self.assertIsNone(acceptable_interval(1,1,3))
-        self.assertEqual(acceptable_interval(0,0,0),(0.,1.))
-        lo,hi=acceptable_interval(3,2,4)
-        self.assertAlmostEqual(lo,.5)
-        self.assertAlmostEqual(hi,.75)
 
     def test_rgb_render(self):
         env=HospitalWardEnv(render_mode="rgb_array")

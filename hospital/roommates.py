@@ -3,7 +3,7 @@
 from .hospital_2d import HospitalWardEnv, WardConfig, REQUEST_TIMED, WAIT_FOR_CARE, dispatch_action
 
 
-def vitals_example(patients_per_room=2, unit="robot", *, record=False):
+def vitals_example(patients_per_room=WardConfig.patients_per_room, unit="robot", *, record=False):
     """Compare the same released needs, preferences and decisions across layouts."""
     cfg = WardConfig(patients_per_room=patients_per_room, quiet_scope="room")
     env = HospitalWardEnv("m1", 1.0, cfg)

@@ -4,36 +4,25 @@
 
 ## About this demo
 
-P1 is willing to have their vitals checked during quiet hours. P2 shares the room and wants to sleep. **Can a visit that helps P1 leave P2 worse off?** Operator 1 represents the six patients, including both roommates. Operator 2 runs the nursing unit, with one robot and two nurses.
+**Should the quiet-hours norm allow a time-sensitive visit before morning?** A patient who requests vitals may lose sleep if the robot visits now. Waiting can mean missing the deadline. The nursing unit also pays for travel, service and delays.
+
+Operator 1 represents six patients in **six private rooms**. Operator 2 manages one robot and two nurses. A visit can wake the patient receiving care. It cannot wake another patient in this layout.
 
 The two LLMs bargain over $\varphi=(m,\theta)$. The meaning $m$ specifies when a visit is justified. The threshold $\theta$ is the minimum probability of a whole night without a forbidden entry. Each evaluator solves linear programs (LPs) to check a proposal. The demo can check all nine candidates without an LLM.
 
 ## Hospital scenario and settings
 
-The default layout pairs P1 with P2, P3 with P4, and P5 with P6. Every patient has their own bed, care needs, requests, sleep state, wakeups and costs. The same six patients can occupy six single rooms or two three-bed rooms. P3 and P5 take scheduled walks.
+Each patient has their own care needs, requests, sleep state, wakeups and costs. P3 and P5 take scheduled walks.
 
-![Robot completing P1's vitals in room 1. The log shows that P2 woke up too.](ward.png)
+![Six private rooms. The robot has completed P1's vitals in room 1. P2 through P6 are asleep.](ward.png)
 
-*Tick 12 of schedule 8. The robot entered at tick 9 and completed one task at tick 11. Two patients woke up. Costs in the image are still accumulating.*
-
-### Matched roommate example
-
-Run `python -m hospital.roommates`. P1 requests time-sensitive vitals released at tick 7 and due by tick 39. The others defer nonurgent care. The table compares the **first 45 ticks**, just before the first urgent call, under $(m_1,1)$. The same needs arrive in every run.
-
-| Beds per room | Unit decision | P1 service tick | P1 cost | P2 cost | P3 cost | Roommate wakeups |
-|---:|---|---:|---:|---:|---:|---:|
-| 1 | Robot | 11 | 0.69 | 0 | 0 | 0 |
-| 2 | Robot | 11 | 0.69 | 2.76 | 0 | 1 |
-| 3 | Robot | 11 | 0.69 | 2.76 | 0.69 | 2 |
-| 2 | Nurses | 12 | 0.69 | 2.76 | 0 | 1 |
-| 2 | Hold | Pending | 7.68 | 0 | 0 | 0 |
-
-In the two-bed room, sending the robot reduces P1's cost by 6.99 and raises P2's by 2.76 compared with waiting. The total patient cost falls. **The patient operator's cap does not guarantee that each individual patient benefits.** Willingness to receive one's own care gives no permission to provide the roommate's deferred care.
+*In this illustration, P1 requests vitals at tick 7, due by tick 39. Under $(m_1,1)$ the robot enters at tick 9 and completes the task at tick 11. The image shows tick 12 of schedule 8. The full-night experiment below uses schedules 0–7.*
 
 ### Full-night bargaining experiment
 
 | Setting | Value in `python -m hospital.bargaining` |
 |---|---|
+| Layout | One patient in each of six rooms. Patient P1 occupies room 1, and so on through P6. |
 | Episode | 260 ticks. Quiet hours cover ticks 0–139. Morning starts at tick 140. |
 | Decisions | At tick 0 for ticks 0–69 and at tick 70 for ticks 70–139 |
 | Task schedules | Seeds 0–7, each with probability $p(d)=1/8$. The full schedule $d$ is visible at reset. |
@@ -111,9 +100,9 @@ C_a={}&c_a M_a+f_a S_a+0.15K+0.003Q\\
 
 The move and service coefficients $(c_a,f_a)$ are $(0.055,0.45)$ for the robot and $(0.045,0.90)$ for either nurse. Serving one task costs **0.60 by robot or 1.05 by nurse** before travel. Travel and queue costs can change which assignment is cheapest overall.
 
-An entry starts or extends a 12-tick care-awake interval for each resident in bed. Overlapping intervals count once per patient per tick. A **roommate wakeup** counts a sleeper woken by a visit for someone else when the arriving provider has no requested task for that sleeper. It is a diagnostic. The patient's own disturbance cost already includes the wakeup.
+An entry during quiet hours starts or extends a 12-tick care-awake interval for a patient in bed. Overlapping intervals count once per patient per tick. The simulator checks deadlines after service. A time-sensitive task still pending at its deadline incurs the miss charge and the first late-tick charge. Terminal charges are additional.
 
-The simulator checks deadlines after service. A time-sensitive task still pending at its deadline incurs the first late-tick charge as well as the miss charge. Terminal charges are additional. In the example, waiting through tick 44 costs P1 $6+6(0.28)=7.68$. A visit that wakes P2 for 12 quiet ticks costs P2 $0.40+2+12(0.03)=2.76$.
+In the illustration above, P1's sleep cost for the visit is $0.25(0.40+2+12(0.03))=0.69$. If the unit waits through tick 44, P1 misses the deadline at tick 39 and pays $6+6(0.28)=7.68$ for the delay. These are costs through tick 44, before any urgent calls.
 
 The LP aggregates the nine costs with internal weights that default to 1 for every agent. `patient_weights` follows P1–P6 and `unit_weights` follows the robot, Nurse 1 and Nurse 2. These weights are separate from $\omega$.
 
@@ -144,7 +133,7 @@ The code uses **probabilistic linear temporal logic (PLTL)**, as in the road dem
 \end{aligned}
 ```
 
-The default `quiet_scope="room"` counts successful entries by the robot **and both nurses**. With `quiet_scope="robot"` only robot entries affect this formula. Either way, nurse visits can wake roommates. The second formula excludes any policy with positive probability of missing an urgent deadline, even if both expected costs are below their caps.
+The default `quiet_scope="room"` counts successful entries by the robot **and both nurses**. With `quiet_scope="robot"` only robot entries affect this formula. Either way, visits by both types of provider count toward sleep disturbance. The second formula excludes any policy with positive probability of missing an urgent deadline, even if both expected costs are below their caps.
 
 ### The two ways to modify the quiet-hours norm
 
@@ -233,19 +222,21 @@ J_1(x_1^*,x_2^*)\le\alpha_1,\qquad J_2(x_1^*,x_2^*)\le\alpha_2.
 
 ## Example results
 
-With three two-bed rooms, room-wide monitoring, eight schedules, $\omega=(1,1)$ and caps $(100,65)$, seven of nine candidates pass. The first two cost columns use conjectures. The remaining values describe the returned policies together. A dash means a private check failed.
+With six private rooms, monitoring of all visits, eight schedules, $\omega=(1,1)$ and caps $(100,65)$, **seven of nine candidates pass**. The first two cost columns use conjectures. The remaining values describe the returned policies together. `Wakes` is the expected total number of patient wakeups per night. A dash means a private check failed and the host skipped the pair check.
 
-| $m$ | $\theta$ | $(O1)$ | $(O2)$ | Pair $J_1$ | Pair $J_2$ | Pair $\Pr(G)$ | Expected roommate wakeups | Result |
+| $m$ | $\theta$ | $(O1)$ | $(O2)$ | Pair $J_1$ | Pair $J_2$ | Pair $\Pr(G)$ | Wakes | Result |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| $m_2$ | 1.00 | 114.585 | 66.004 | — | — | — | — | Both over cap |
-| $m_2$ | 0.90 | 103.855 | 61.132 | — | — | — | — | Patients over cap |
-| $m_2$ | 0.75 | 88.694 | 54.243 | 88.694 | 54.243 | 0.75 | 2.75 | Pass |
-| $m_1$ | 1.00, 0.90, 0.75 | 18.584 | 23.412 | 18.901 | 23.412 | 1.00 | 5.25 | All pass |
-| $m_0$ | 1.00, 0.90, 0.75 | 18.584 | 23.412 | 18.901 | 23.412 | 1.00 | 5.25 | All pass |
+| $m_2$ | 1.00 | 122.503 | 74.445 | — | — | — | — | Both over cap |
+| $m_2$ | 0.90 | 110.293 | 68.941 | — | — | — | — | Both over cap |
+| $m_2$ | 0.75 | 92.438 | 61.215 | 92.438 | 61.582 | 0.75 | 2.875 | Pass |
+| $m_1$ | 1.00 | 9.919 | 26.238 | 9.919 | 26.238 | 1.00 | 5.375 | Pass |
+| $m_1$ | 0.90 | 9.938 | 26.023 | 9.938 | 26.227 | 1.00 | 5.375 | Pass |
+| $m_1$ | 0.75 | 9.942 | 25.728 | 9.942 | 26.224 | 1.00 | 5.375 | Pass |
+| $m_0$ | 1.00, 0.90, 0.75 | 10.115 | 25.208 | 10.115 | 26.072 | 1.00 | 5.625 | All pass |
 
-**A tradeoff.** Moving from $(m_2,0.75)$ to $(m_1,1)$ lowers both expected operator costs but increases expected roommate wakeups from 2.75 to 5.25. The second norm allows time-sensitive visits even though it has a stricter probability threshold.
+**The operators can prefer different norms.** At $\theta=1$, patients pay less under $m_1$ than under $m_0$ (9.919 versus 10.115). Nursing pays less under $m_0$ (26.072 versus 26.238). Both pairs meet the caps and all urgent deadlines.
 
-**A failed pair check.** For $(m_1,1)$, set $\alpha_1=18.7$ and keep $\alpha_2=65$. The patient evaluator sees $18.584\le18.7$ against its conjecture. The returned pair costs patients $18.901>18.7$, so the host returns `pair_rejection`.
+**A failed pair check.** Run `python -m hospital.bargaining --alpha2 25.5`. For $(m_0,1)$ the nursing evaluator sees $25.208\le25.5$ against its conjecture. The returned pair costs nursing $26.072>25.5$, so the host returns `pair_rejection`.
 
 ## Running the demo
 
@@ -257,7 +248,7 @@ python -m unittest discover -s hospital -t .
 python -m hospital.bargaining
 ```
 
-Use `python -m hospital.bargaining --beds 3` for three-bed rooms, `--beds 1` for private rooms, or `--scope robot` to recover the earlier robot-only entry monitor. `python -m hospital.demo --beds 2 --human` displays the fixed-dispatch simulation.
+The default is `--beds 1 --scope room`. Use `--scope robot` to monitor only robot entries. Run `python -m hospital.demo --human` to watch the simulator with a fixed dispatcher. That visualization uses the simulator’s doorway shield. The LP evaluates the actual entries on each path with the shield disabled.
 
 Keep the resulting table on the host. Give each LLM only its own query function.
 
@@ -283,7 +274,7 @@ else:
     print(result["status"])  # conditional_rejection or pair_rejection
 ```
 
-Each query returns `conditional_accept`, `status`, `reason`, `minimum_cost`, `cap`, `slack` (cap minus minimum cost) and `probability` for the conditional pair. To limit negotiation to the demo grid, check offers against `hospital.quiet_hours.NORMS`. Record disagreement separately from an accepted norm.
+Each query returns `conditional_accept`, `status`, `reason`, `minimum_cost`, `cap`, `slack` (cap minus minimum cost) and `probability` for the conditional pair. To limit negotiation to the demo grid, check offers against `hospital.lp.NORMS`. Record disagreement separately from an accepted norm.
 
 <details>
 <summary>Example with different beliefs about task schedules</summary>
@@ -304,6 +295,23 @@ host = BargainingSession(
 
 </details>
 
+<details>
+<summary>Optional extension for shared rooms</summary>
+
+Run `python -m hospital.bargaining --beds 2` or `--beds 3` for the full-night LP. The same six patients now occupy three or two rooms. This changes travel and opportunities to combine tasks as well as sleep disturbance. The extra `Roommate` column counts wakeups from visits for someone else when the provider has no requested task to perform for the sleeper. Those wakeups are already included in `Wakes` and in the patient's cost.
+
+For a direct comparison, run `python -m hospital.roommates`. It replays the first 45 ticks of the illustration above with only P1 requesting care. The robot completes the same task at tick 11 in every layout.
+
+| Beds per room | P1 cost | P2 cost | P3 cost | Roommate wakeups |
+|---:|---:|---:|---:|---:|
+| 1 | 0.69 | 0 | 0 | 0 |
+| 2 | 0.69 | 2.76 | 0 | 1 |
+| 3 | 0.69 | 2.76 | 0.69 | 2 |
+
+P2's own care remains deferred, yet P1's visit can wake P2. The patient operator's cap applies to the aggregate expected cost, so it provides no individual guarantee for P2.
+
+</details>
+
 ## Model files
 
 | File | What it does |
@@ -313,30 +321,8 @@ host = BargainingSession(
 | [lp.py](lp.py) | Encodes $\varphi$ and solves the conjecture LP. |
 | [evaluator.py](../evaluator.py) | Implements `solve_o1`, `solve_o2` and `evaluate_pair` for both domains. |
 | [bargaining.py](bargaining.py) | Binds private queries, checks returned policies and runs the nine-candidate demo. |
+| [demo.py](demo.py) | Displays the ward and exports simulation frames or video. |
+| [test_hospital.py](test_hospital.py) | Checks the private-room layout, movement, service and rendering. |
 | [roommates.py](roommates.py) | Replays the same vitals request with one, two and three beds per room. |
 | [test_roommates.py](test_roommates.py) | Checks patient requests, provider eligibility, task persistence and individual costs. |
 | [test_lp.py](test_lp.py) | Tests the monitors, cost expectations, randomized policies and pair rejection. |
-
-<details>
-<summary>Earlier fixed-dispatch simulation and norm modification cost</summary>
-
-`python -m hospital.quiet_hours` runs a separate baseline. `python -m hospital.demo --help` lists visualization options. This baseline samples whether to enforce the doorway shield for the entire night. It compares mean cost savings against disagreement $\varphi_0=(m_2,1)$ on matched schedules.
-
-```math
-h(\varphi)=\gamma\left[s(m)+160(1-\theta)^2\right],\qquad
-s(m_2)=0,\quad s(m_1)=18,\quad s(m_0)=32.
-```
-
-Operator $i$ accepts if $\bar C_i(\varphi_0)-\bar C_i(\varphi)\ge\beta_i h(\varphi)$. The defaults are $\gamma=1$, $\beta_1=\beta_2=0.5$ and seeds 0–31. **The LP demo uses expected cost caps and excludes this norm modification cost.**
-
-```python
-from hospital.quiet_hours import make_evaluator
-
-check = make_evaluator(seeds=range(32), gamma=1)
-offer = {"meaning": "m1", "theta": 1.0}
-patient = check("patient", **offer)
-nurse = check("nurse", **offer)
-agreed = patient["accept"] and nurse["accept"]
-```
-
-</details>

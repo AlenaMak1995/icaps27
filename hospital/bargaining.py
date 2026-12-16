@@ -3,9 +3,8 @@
 from copy import deepcopy
 from functools import lru_cache
 
-from .lp import HospitalEvaluator, quiet_hours_norm
+from .lp import NORMS, HospitalEvaluator, quiet_hours_norm
 from .lp_model import ROLES
-from .quiet_hours import NORMS
 
 
 class BargainingSession:
@@ -70,7 +69,7 @@ if __name__ == "__main__":
     from .hospital_2d import WardConfig
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--beds", type=int, choices=(1, 2, 3), default=2)
+    parser.add_argument("--beds", type=int, choices=(1, 2, 3), default=WardConfig.patients_per_room)
     parser.add_argument("--scope", choices=("room", "robot"), default="room")
     parser.add_argument("--alpha1", type=float, default=100.)
     parser.add_argument("--alpha2", type=float, default=65.)
@@ -80,15 +79,18 @@ if __name__ == "__main__":
     print(f"Beds per room {args.beds}, scope {args.scope}, caps {args.alpha1:g} and {args.alpha2:g}")
     patient = session.private_tool("patient")
     nurse = session.private_tool("nurse")
-    print("norm  theta   O1      O2      pair J1  pair J2  Pr(G)   Wakes   decision")
+    extra = " Roommate" if args.beds > 1 else ""
+    print(f"norm  theta   O1      O2      pair J1  pair J2  Pr(G)   Wakes {extra}  decision")
     for offer in NORMS:
         p, n = patient(*offer), nurse(*offer)
         decision = session.finalize(*offer)
         pair = decision["pair"]
-        summary = ["-"] * 4
+        summary = ["-"] * (5 if args.beds > 1 else 4)
         if pair:
             summary = [*pair["costs"].values(), pair["checks"]["norm"][offer[0]]["probability"],
-                       pair["agents"]["roommate_wakeups"]]
+                       sum(pair["agents"]["patient_wakeups"])]
+            if args.beds > 1:
+                summary.append(pair["agents"]["roommate_wakeups"])
         values = [p["minimum_cost"], n["minimum_cost"], *summary]
         row = " ".join(f"{v:7.3f}" if isinstance(v, float) else "      -" for v in values)
         print(f"{offer[0]}    {offer[1]:.2f} {row}   {decision['status']}")
