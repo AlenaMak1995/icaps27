@@ -6,7 +6,7 @@ from numbers import Integral, Real
 import numpy as np
 
 from evaluator import OccupancyEvaluator
-from .hospital_2d import MEANINGS
+from .hospital_2d import MEANINGS, WardConfig
 from .lp_model import ROLES, WardLPData
 
 
@@ -28,10 +28,20 @@ def _distribution(values, size):
     return np.asarray(values, dtype=float) / sum(values)
 
 
+def _weights(values, size):
+    values = tuple(values)
+    if (len(values) != size or any(isinstance(w, bool) or not isinstance(w, Real)
+                                   or not isfinite(w) or w < 0 for w in values)
+            or not any(values)):
+        raise ValueError(f"Use {size} nonnegative finite weights with positive sum")
+    return np.asarray(values, dtype=float)
+
+
 class HospitalEvaluator(OccupancyEvaluator):
     """Operator 1 represents patients and operator 2 represents nursing staff."""
 
-    def __init__(self, seeds=range(8), probabilities=None):
+    def __init__(self, seeds=range(8), probabilities=None, *, cfg=None, profiles=None,
+                 patient_weights=(1.,) * 6, unit_weights=(1.,) * 3):
         seeds = tuple(seeds)
         if (not seeds or any(isinstance(s, bool) or not isinstance(s, Integral)
                              or s < 0 for s in seeds) or len(set(seeds)) != len(seeds)):
@@ -40,11 +50,27 @@ class HospitalEvaluator(OccupancyEvaluator):
              else _distribution(probabilities, len(seeds)))
         if np.any(p == 0):
             raise ValueError("Remove zero-probability schedules from the model")
-        data = WardLPData(seeds, p)
+        self.patient_weights = _weights(patient_weights, 6)
+        self.unit_weights = _weights(unit_weights, 3)
+        data = WardLPData(seeds, p, cfg or WardConfig(), profiles)
+        data.C = np.stack([self.patient_weights @ data.patient_costs,
+                           self.unit_weights @ data.unit_costs])
         super().__init__(
             data, -np.stack([data.q[m] for m in MEANINGS]), tuple(MEANINGS),
             {"no_urgent_miss": 1.0}, ROLES, tolerance=1e-7,
         )
+
+    def evaluate_pair(self, norm, x1, x2, alpha1, alpha2):
+        """Keep individual costs and sleep outcomes in the host's report."""
+        result = super().evaluate_pair(norm, x1, x2, alpha1, alpha2)
+        flow = self._pair_occupancy(self._policy(0, x1), self._policy(1, x2))
+        result["agents"] = {
+            "patient_costs": (self.data.patient_costs @ flow).tolist(),
+            "unit_costs": (self.data.unit_costs @ flow).tolist(),
+            "patient_wakeups": (self.data.wakeups @ flow).tolist(),
+            "roommate_wakeups": float(self.data.roommate_wakeups @ flow),
+        }
+        return result
 
     def _norm_rhs(self, norm):
         meaning, theta = quiet_hours_norm(*norm)
@@ -58,16 +84,14 @@ class HospitalEvaluator(OccupancyEvaluator):
         Beliefs never change the physical flow or PLTL probability.
         """
         rhs = self._norm_rhs(norm)
-        if (len(omega) != 2 or any(isinstance(w, bool) or not isinstance(w, Real)
-                                   or not isfinite(w) or w < 0 for w in omega) or not any(omega)):
-            raise ValueError("Use two nonnegative finite weights with positive sum")
+        omega = _weights(omega, 2)
         p = self.data.probabilities
         costs = self.data.C.copy()
         for row, belief in zip(costs, (patient_belief, nurse_belief)):
             if belief is not None:
                 b = _distribution(belief, len(p))
                 row *= (b / p)[self.data.schedule_index]
-        result = self._solve_lp(np.asarray(omega) @ costs, rhs)
+        result = self._solve_lp(omega @ costs, rhs)
         if result.status == 2:
             return {"status": "infeasible", "reason": "hard_or_norm_constraints"}
         if not result.success:

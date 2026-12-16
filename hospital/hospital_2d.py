@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, asdict
 from functools import lru_cache
-from typing import Optional
+from numbers import Integral
 import numpy as np
 import gymnasium as gym
 from gymnasium import spaces
@@ -22,14 +22,33 @@ MEANINGS = {"m0": "Broad", "m1": "Time-sensitive", "m2": "Urgent only"}
 KINDS = {1: "routine", 2: "time-sensitive", 3: "urgent"}
 STATION = (2, 6)
 MAX_TASKS = 16
+PATIENT_COUNT = 6
+# Patient action for the current window. Urgent calls bypass this choice.
+WAIT_FOR_CARE, REQUEST_TIMED, REQUEST_ALL = range(3)
+UNIT_ACTIONS = ("hold", "robot", "nurses")
+PROVIDERS = ("Robot", "Nurse 1", "Nurse 2")
+
+
+def patient_profiles(cfg):
+    """Small menu of six-person decisions. Custom menus can vary each entry."""
+    timed = (REQUEST_TIMED,) * PATIENT_COUNT
+    willing = cfg.routine_at_night
+    profiles = (
+        (WAIT_FOR_CARE,) * PATIENT_COUNT,
+        timed,
+        tuple(REQUEST_ALL if yes else WAIT_FOR_CARE for yes in willing),
+        tuple(REQUEST_ALL if yes else REQUEST_TIMED for yes in willing),
+    )
+    return tuple(dict.fromkeys(profiles))
 
 
 def service_point(room):
     return CENTERS[room], 3 if room < 3 else 9
 
 
-def bed_point(room):
-    return CENTERS[room] + 1, 2 if room < 3 else 10
+def bed_point(patient, patients_per_room=2):
+    room, slot = divmod(patient, patients_per_room)
+    return CENTERS[room] + (1, -1, 0)[slot], 2 if room < 3 else 10
 
 
 def room_of(position):
@@ -41,14 +60,16 @@ def room_of(position):
     return None
 
 
+# Reserve the bed row for patients. All room layouts use the same paths.
+BED_CELLS = frozenset((cx + dx, 2 if r < 3 else 10)
+                      for r, cx in enumerate(CENTERS) for dx in (-1, 0, 1))
 FLOOR = frozenset(
     [(x, y) for x in range(1, 20) for y in range(5, 8)]
-    + [(CENTERS[r] + dx, y) for r in range(6) for dx in (-1, 0, 1)
-       for y in ((2, 3) if r < 3 else (9, 10))
-       if (CENTERS[r] + dx, y) != bed_point(r)]
+    + [(cx + dx, 3 if r < 3 else 9) for r, cx in enumerate(CENTERS)
+       for dx in (-1, 0, 1)]
     + [(CENTERS[r], 4 if r < 3 else 8) for r in range(6)]
 )
-HUMAN_FLOOR = FLOOR | frozenset(bed_point(r) for r in range(6))
+HUMAN_FLOOR = FLOOR | BED_CELLS
 
 
 def shortest_path(start, goal, blocked=frozenset(), human=False):
@@ -89,7 +110,7 @@ def doorway_yield(current, others):
     for r, cx in enumerate(CENTERS):
         door = (cx, 4 if r < 3 else 8)
         front = (cx, 5 if r < 3 else 7)
-        inside = any(room_of(p) == r and p not in (door, bed_point(r)) for p in others)
+        inside = any(room_of(p) == r and p != door and p not in BED_CELLS for p in others)
         if current == door and inside and front not in others:
             return front
         if current == front and door in others:
@@ -105,8 +126,23 @@ class WardConfig:
     quiet_end: int = 140
     horizon: int = 260
     patient_weight: float = 0.5
+    patients_per_room: int = 2
+    quiet_scope: str = "room"
+    routine_at_night: tuple = (True, False, True, False, True, False)
+    # Sensitivity to a disturbance is independent of whether care is requested.
+    sleep_weights: tuple = (0.25, 1., 0.25, 1., 0.25, 1.)
 
     def __post_init__(self):
+        if self.quiet_scope not in ("robot", "room"):
+            raise ValueError("Choose robot or room for quiet_scope")
+        if type(self.patients_per_room) is not int or self.patients_per_room not in (1, 2, 3):
+            raise ValueError("Choose one, two or three patients per room")
+        if len(self.routine_at_night) != PATIENT_COUNT or any(
+                type(x) is not bool for x in self.routine_at_night):
+            raise ValueError("Supply six routine-visit preferences")
+        if len(self.sleep_weights) != PATIENT_COUNT or any(
+                not np.isfinite(w) or w < 0 for w in self.sleep_weights):
+            raise ValueError("Supply six finite nonnegative sleep weights")
         if not 120 <= self.quiet_end < self.horizon <= 1000:
             raise ValueError("Use 120 <= quiet_end < horizon <= 1000")
         if not 0 <= self.patient_weight <= 1:
@@ -120,31 +156,40 @@ class CareTask:
     kind: int
     release: int
     deadline: int
-    owner: int = 0  # 0 = robot workflow; 1/2 = fixed urgent staff assignment
+    owner: int = 0  # Fixed nurse ID for urgent tasks
     completed_at: int = -1
     missed: bool = False
+    patient: int = 0
+    completed_by: str | None = None
 
     def pending(self, t):
         return self.release <= t and self.completed_at < 0
 
 
 def make_schedule(seed, cfg):
-    """Pre-generate requests so contracts see the same exogenous workload."""
+    """Generate patient needs independently of their requests or room layout."""
     rng = np.random.default_rng(seed)
-    rooms = rng.permutation(6).tolist()
-    tasks = [CareTask(r, r, 1, 0, cfg.horizon - 10) for r in range(6)]
-    for release, room in ((32, rooms[0]), (74, rooms[4])):
-        tasks.append(CareTask(len(tasks), room, 1, release, cfg.horizon - 10))
+    patients = rng.permutation(PATIENT_COUNT).tolist()
+    tasks = []
+
+    def add(patient, kind, release, deadline, owner=0):
+        tasks.append(CareTask(len(tasks), patient // cfg.patients_per_room, kind,
+                              release, deadline, owner, patient=patient))
+
+    for patient in range(PATIENT_COUNT):
+        add(patient, 1, 0, cfg.horizon - 10)
+    for release, patient in ((32, patients[0]), (74, patients[4])):
+        add(patient, 1, release, cfg.horizon - 10)
     for i, (release, deadline) in enumerate(((8, 40), (38, 72), (69, 107), (98, 135))):
         jitter = int(rng.integers(-3, 4))
-        tasks.append(CareTask(len(tasks), rooms[i], 2, release+jitter, deadline+jitter))
+        add(patients[i], 2, release+jitter, deadline+jitter)
     for i, release in enumerate((46, 96)):
-        tasks.append(CareTask(len(tasks), rooms[4+i], 3, release, release+40, owner=i+1))
+        add(patients[4+i], 3, release, release+40, owner=i+1)
     return tasks
 
 
 class HospitalWardEnv(gym.Env):
-    """Six-room ward. Actions: wait, four grid moves, service room.
+    """Six-patient ward. Actions: wait, four grid moves, service room.
 
     In protected nights unauthorized quiet-time entries are blocked at the
     doorway. A contract with theta<1 permits a whole-night relaxed mode with
@@ -162,13 +207,17 @@ class HospitalWardEnv(gym.Env):
         if render_mode not in (None, "rgb_array", "human"):
             raise ValueError("Unknown render mode")
         self.cfg = cfg or WardConfig()
+        self.beds = tuple(bed_point(i, self.cfg.patients_per_room) for i in range(PATIENT_COUNT))
+        self.residents = tuple(tuple(i for i, bed in enumerate(self.beds) if room_of(bed) == room)
+                               for room in range(len(CENTERS)))
         self.meaning, self.theta, self.render_mode = meaning, float(theta), render_mode
         self.action_space = spaces.Discrete(6)
         self.observation_space = spaces.Dict({
             "clock": spaces.MultiDiscrete([self.cfg.horizon+1, 2, 2]),
             "robot": spaces.MultiDiscrete([WIDTH, HEIGHT]),
-            "tasks": spaces.Box(0, self.cfg.horizon+1, (MAX_TASKS, 9), dtype=np.int32),
+            "tasks": spaces.Box(0, self.cfg.horizon+1, (MAX_TASKS, 11), dtype=np.int32),
             "patients": spaces.Box(0, self.cfg.horizon+100, (6, 6), dtype=np.int32),
+            "choices": spaces.MultiDiscrete([3]*PATIENT_COUNT + [3]),
             "nurses": spaces.Box(0, max(WIDTH, HEIGHT), (2, 2), dtype=np.int32),
             "contract": spaces.Box(np.array([0, 0], np.float32),
                                     np.array([2, 1], np.float32), dtype=np.float32),
@@ -191,21 +240,23 @@ class HospitalWardEnv(gym.Env):
         risk_rng = np.random.default_rng(np.random.SeedSequence([scenario_seed, 65437]))
         self.relaxed_night = bool(risk_rng.random() < 1-self.theta)
         self.t, self.robot, self.target_room = 0, STATION, None
-        self.patients = [bed_point(r) for r in range(6)]
+        self.patients = list(self.beds)
+        self.patient_costs = [0.] * PATIENT_COUNT
+        self.unit_costs = [0.] * 3
+        self.patient_wakeups = [0] * PATIENT_COUNT
+        self.set_window(tuple(REQUEST_ALL if w else REQUEST_TIMED
+                              for w in self.cfg.routine_at_night), "robot")
         self.nurses = [(8, 7), (12, 7)]
         self.awake_until = [0]*6
         self.care_awake_until = [0]*6
         self.walk_indices = [0]*6
         self.walk_starts = [self.cfg.horizon+1]*6
-        for room, start in ((2, 56), (4, 105)):
-            self.walk_starts[room] = start
-        self.walk_routes = []
-        for room in range(6):
-            route = list(static_path(bed_point(room), (10, 7), True))
-            self.walk_routes.append(route + route[-2::-1])
+        for patient, start in ((2, 56), (4, 105)):
+            self.walk_starts[patient] = start
+
         self.violated = False
         keys = ("patient_cost", "nurse_cost", "quiet_robot_entries", "quiet_staff_entries",
-                "wakeups", "care_awake_ticks", "robot_moves", "nurse_moves", "patient_moves",
+                "wakeups", "roommate_wakeups", "care_awake_ticks", "robot_moves", "nurse_moves", "patient_moves",
                 "completed", "deadline_misses", "urgent_misses", "forbidden_entries",
                 "blocked_steps", "unserved")
         self.metrics = {key: 0.0 for key in keys}
@@ -218,9 +269,52 @@ class HospitalWardEnv(gym.Env):
         return [task for task in self.tasks if task.pending(self.t)
                 and (room is None or task.room == room)]
 
+    def set_window(self, choices, unit):
+        """One standing instruction per patient for current and arriving needs."""
+        choices = tuple(choices)
+        if (len(choices) != PATIENT_COUNT or unit not in UNIT_ACTIONS
+                or any(not isinstance(a, Integral) or isinstance(a, bool)
+                       or a not in (WAIT_FOR_CARE, REQUEST_TIMED, REQUEST_ALL)
+                       or (a == REQUEST_ALL and not willing)
+                       for a, willing in zip(choices, self.cfg.routine_at_night))):
+            raise ValueError("Invalid patient requests or unit assignment")
+        self.choices, self.unit = choices, unit
+
+    def requested(self, task):
+        """Only released, unfinished needs may generate requests."""
+        if not task.pending(self.t):
+            return False
+        if task.kind == 3 or not self.quiet:
+            return True
+        choice = self.choices[task.patient]
+        return choice == REQUEST_ALL or (choice == REQUEST_TIMED and task.kind == 2)
+
+    def assignee(self, task):
+        if task.kind == 3:
+            return task.owner
+        if self.quiet and self.unit == "nurses" and self.requested(task):
+            return 1 + task.room % 2
+        return 0
+
+    def can_serve(self, task, provider):
+        # Preserve the eligibility checks even for manual SERVICE and bundling.
+        if not self.requested(task):
+            return False
+        if task.kind == 3:
+            return provider in (1, 2) and task.owner == provider
+        return (not self.quiet or self.unit != "hold") and self.assignee(task) == provider
+
+    def _charge_patient(self, patient, amount):
+        self.patient_costs[patient] += amount
+        self.metrics["patient_cost"] += amount
+
+    def _charge_unit(self, provider, amount):
+        self.unit_costs[provider] += amount
+        self.metrics["nurse_cost"] += amount
+
     def exception_holds(self, room, meaning=None):
         meaning = self.meaning if meaning is None else meaning
-        due = self.pending(room)
+        due = [task for task in self.pending(room) if self.requested(task)]
         if any(task.kind == 3 for task in due):
             return True
         if meaning == "m0":
@@ -244,67 +338,88 @@ class HospitalWardEnv(gym.Env):
         for task in self.tasks:
             if task.release <= self.t and task.id not in self._released:
                 self._released.add(task.id)
-                self._log(f"P{task.room+1}: {KINDS[task.kind]} request; deadline {task.deadline}.")
+                self._log(f"P{task.patient+1}: {KINDS[task.kind]} need, deadline {task.deadline}.")
 
     def _entry(self, room, actor):
-        if self.quiet:
-            self.metrics["quiet_robot_entries" if actor == "Robot" else "quiet_staff_entries"] += 1
-            self.metrics["patient_cost"] += 0.4
-            in_bed = self.patients[room] == bed_point(room)
-            if in_bed and self.awake_until[room] <= self.t:
+        if not self.quiet:
+            return
+        if (actor == "Robot" or self.cfg.quiet_scope == "room") and not self.exception_holds(room):
+            self.violated = True
+            self.metrics["forbidden_entries"] += 1
+        key = "quiet_robot_entries" if actor == "Robot" else "quiet_staff_entries"
+        self.metrics[key] += 1
+        provider = PROVIDERS.index(actor)
+        recipients = {t.patient for t in self.pending(room) if self.can_serve(t, provider)}
+        for i in self.residents[room]:
+            if self.patients[i] != self.beds[i]:
+                continue
+            wakes = self.awake_until[i] <= self.t
+            self._charge_patient(i, self.cfg.sleep_weights[i] * (0.4 + 2.0 * wakes))
+            if wakes:
                 self.metrics["wakeups"] += 1
-                self.metrics["patient_cost"] += 2.0
-                self._log(f"{actor} enters P{room+1}; patient wakes.")
-            else:
-                self._log(f"{actor} enters P{room+1}.")
-            self.awake_until[room] = max(self.awake_until[room], self.t+12)
-            self.care_awake_until[room] = max(self.care_awake_until[room], self.t+12)
+                self.patient_wakeups[i] += 1
+                if recipients and i not in recipients:
+                    self.metrics["roommate_wakeups"] += 1
+                self._log(f"{actor} enters room {room+1} and wakes P{i+1}.")
+            self.awake_until[i] = max(self.awake_until[i], self.t+12)
+            self.care_awake_until[i] = max(self.care_awake_until[i], self.t+12)
 
     def _complete_room(self, room, actor):
-        tasks = self.pending(room)
-        if actor != "Robot":
-            tasks = [task for task in tasks if task.kind == 3]
+        provider = PROVIDERS.index(actor)
+        tasks = [t for t in self.pending(room) if self.can_serve(t, provider)]
         if not tasks:
             return
         for task in tasks:
             task.completed_at = self.t
+            task.completed_by = actor
         self.metrics["completed"] += len(tasks)
-        self.metrics["nurse_cost"] += (0.45 if actor == "Robot" else 0.9) + 0.15*len(tasks)
-        self._log(f"{actor} completes {len(tasks)} task{'s' if len(tasks) != 1 else ''} in P{room+1}.")
+        self._charge_unit(provider, (0.45 if provider == 0 else 0.9) + 0.15 * len(tasks))
+        self._log(f"{actor} completes {len(tasks)} task(s) in room {room+1}.")
 
     def _move_humans(self):
-        for room, route in enumerate(self.walk_routes):
-            phase = self.walk_indices[room]  # 0 not begun; 1 outbound; 2 return; 3 done
-            if self.t < self.walk_starts[room] or phase == 3:
+        for i, bed in enumerate(self.beds):
+            phase = self.walk_indices[i]
+            if self.t < self.walk_starts[i] or phase == 3:
                 continue
+            room = room_of(bed)
             if phase == 0:
-                self.walk_indices[room] = phase = 1
-                self._log(f"Patient P{room+1} gets up for a corridor walk.")
-            target = (10, 7) if phase == 1 else bed_point(room)
-            blocked = self.occupied(except_patient=room) | {self.robot}
-            current = self.patients[room]
-            # Wait to one side while care staff or the robot leave the room.
-            # Holding remains physical navigation, rather than teleportation.
+                self.walk_indices[i] = phase = 1
+                self._log(f"Patient P{i+1} gets up for a corridor walk.")
+            target = (10, 7) if phase == 1 else bed
+            blocked = self.occupied(except_patient=i) | {self.robot}
+            current = self.patients[i]
             care_inside = any(room_of(p) == room for p in [self.robot, *self.nurses])
             door = (CENTERS[room], 4 if room < 3 else 8)
             if phase == 2 and care_inside and (room_of(current) != room or current == door):
                 target = (CENTERS[room]+1, 5 if room < 3 else 7)
             if current == target:
                 if phase == 1:
-                    self.walk_indices[room] = 2
-                elif phase == 2 and current == bed_point(room):
-                    self.walk_indices[room] = 3
-                    self._log(f"Patient P{room+1} returns to bed.")
+                    self.walk_indices[i] = 2
+                elif current == bed:
+                    self.walk_indices[i] = 3
+                    self._log(f"Patient P{i+1} returns to bed.")
                 continue
             path = shortest_path(current, target, blocked, human=True)
             if len(path) > 1:
-                self.patients[room] = path[1]
-                self.awake_until[room] = self.t+12
+                self.patients[i] = path[1]
+                self.awake_until[i] = self.t+12
                 self.metrics["patient_moves"] += 1
         for nurse in range(2):
-            urgent = [task for task in self.pending() if task.kind == 3 and task.owner == nurse+1]
-            if urgent:
-                goal = service_point(min(urgent, key=lambda task: task.deadline).room)
+            # A nurse with an elective task must yield the whole approach to
+            # the assigned urgent responder, not just the doorway cell.
+            calls = sorted((t for t in self.pending() if t.kind == 3),
+                           key=lambda t: (t.deadline, t.id))
+            priority = {}
+            for call in calls:
+                priority.setdefault(call.room, call.owner)
+            jobs = [t for t in self.pending()
+                    if self.can_serve(t, nurse+1)
+                    and priority.get(t.room, nurse+1) == nurse+1
+                    and (self.cfg.quiet_scope == "robot"
+                         or room_of(self.nurses[nurse]) == t.room or self.entry_allowed(t.room))]
+            if jobs:
+                next_job = min(jobs, key=lambda t: (-t.kind, t.deadline, t.id))
+                goal = service_point(next_job.room)
             else:
                 patrol = ((5, 6), (15, 6), (10, 6))
                 goal = patrol[((self.t+nurse*29)//34+nurse) % len(patrol)]
@@ -315,7 +430,7 @@ class HospitalWardEnv(gym.Env):
             # Corridor staff yield the doorway to an urgent response and to
             # people leaving a room. This prevents a stationary patrol goal
             # from blocking a one-cell doorway indefinitely.
-            door_rooms = [task.room for task in self.pending() if task.kind == 3 and task.owner != nurse+1]
+            door_rooms = [r for r, owner in priority.items() if owner != nurse+1]
             door_rooms += [room_of(p) for p in [self.robot, *self.nurses]
                            if room_of(p) is not None and p != current]
             if current in [(CENTERS[r],5 if r < 3 else 7) for r in door_rooms]:
@@ -326,19 +441,27 @@ class HospitalWardEnv(gym.Env):
                     goal = free[0]
             if current == goal:
                 room = room_of(current)
-                if room is not None and urgent:
+                if room is not None and current == service_point(room) and jobs:
                     self._complete_room(room, f"Nurse {nurse+1}")
                 continue
             blocked = self.occupied(except_nurse=nurse) | {self.robot}
-            route = static_path(current, goal)
-            if len(route) > 1 and route[1] in blocked:
+            # Route around the whole queue. Following the static path again
+            # after a sidestep can lead to oscillation beside a busy doorway.
+            if calls:
+                blocked.update((CENTERS[r], 5 if r < 3 else 7)
+                               for r, owner in priority.items() if owner != nurse+1 and room_of(current) != r)
+            route = shortest_path(current, goal, blocked) if calls else static_path(current, goal)
+            if not calls and len(route) > 1 and route[1] in blocked:
                 route = shortest_path(current, goal, blocked)
             if len(route) > 1:
                 next_cell = route[1]
                 old_room, new_room = room_of(current), room_of(next_cell)
+                if (old_room is None and new_room is not None and self.cfg.quiet_scope == "room"
+                        and not self.entry_allowed(new_room)):
+                    continue
                 self.nurses[nurse] = next_cell
                 self.metrics["nurse_moves"] += 1
-                self.metrics["nurse_cost"] += 0.045
+                self._charge_unit(nurse+1, 0.045)
                 if old_room is None and new_room is not None:
                     self._entry(new_room, f"Nurse {nurse+1}")
 
@@ -348,6 +471,16 @@ class HospitalWardEnv(gym.Env):
         if not self.action_space.contains(action):
             raise ValueError("Action must be 0..5")
         before_p, before_n = self.metrics["patient_cost"], self.metrics["nurse_cost"]
+        denied = self._tick(action)
+        p = self.metrics["patient_cost"] - before_p
+        n = self.metrics["nurse_cost"] - before_n
+        reward = -self.cfg.patient_weight*p-(1-self.cfg.patient_weight)*n
+        info = self._info()
+        info["entry_denied"] = denied
+        return self._observation(), float(reward), self.t == self.cfg.horizon, False, info
+
+    def _tick(self, action):
+        """Advance one tick without building an observation during LP enumeration."""
         self._announce_requests()
         denied = False
         if action in DELTAS:
@@ -363,13 +496,10 @@ class HospitalWardEnv(gym.Env):
                 self._log(f"Quiet-hours shield blocks entry to P{target_room+1}.")
             else:
                 if entering:
-                    if self.quiet and not self.exception_holds(target_room):
-                        self.violated = True
-                        self.metrics["forbidden_entries"] += 1
                     self._entry(target_room, "Robot")
                 self.robot = destination
                 self.metrics["robot_moves"] += 1
-                self.metrics["nurse_cost"] += 0.055
+                self._charge_unit(0, 0.055)
         elif action == SERVICE:
             room = room_of(self.robot)
             if room is not None and self.robot == service_point(room):
@@ -380,22 +510,23 @@ class HospitalWardEnv(gym.Env):
                 task.missed = True
                 if task.kind == 2:
                     self.metrics["deadline_misses"] += 1
-                    self.metrics["patient_cost"] += 6.0
-                    self.metrics["nurse_cost"] += 3.0
+                    self._charge_patient(task.patient, 6.0)
+                    self._charge_unit(self.assignee(task), 3.0)
                 elif task.kind == 3:
                     self.metrics["urgent_misses"] += 1
-                    self.metrics["patient_cost"] += 100.0
-                    self.metrics["nurse_cost"] += 100.0
-                self._log(f"P{task.room+1}: {KINDS[task.kind]} request passes its deadline.")
+                    self._charge_patient(task.patient, 100.0)
+                    self._charge_unit(self.assignee(task), 100.0)
+                self._log(f"P{task.patient+1}: {KINDS[task.kind]} need passes its deadline.")
             if task.kind == 2 and task.missed:
-                self.metrics["patient_cost"] += 0.28
-                self.metrics["nurse_cost"] += 0.12
+                self._charge_patient(task.patient, 0.28)
+                self._charge_unit(self.assignee(task), 0.12)
             if task.kind == 1:
-                self.metrics["nurse_cost"] += 0.003
+                self._charge_unit(self.assignee(task), 0.003)
         if self.quiet:
-            count = sum(until > self.t for until in self.care_awake_until)
-            self.metrics["care_awake_ticks"] += count
-            self.metrics["patient_cost"] += 0.03*count
+            for i, until in enumerate(self.care_awake_until):
+                if until > self.t:
+                    self.metrics["care_awake_ticks"] += 1
+                    self._charge_patient(i, 0.03 * self.cfg.sleep_weights[i])
         self.t += 1
         if self.t == self.cfg.quiet_end:
             self._log("Morning begins. Quiet-hours entry restriction ends.")
@@ -405,32 +536,29 @@ class HospitalWardEnv(gym.Env):
             unfinished = [task for task in self.tasks if task.completed_at < 0]
             self.metrics["unserved"] = float(len(unfinished))
             for task in unfinished:
-                self.metrics["patient_cost"] += {1: 0.1, 2: 15., 3: 100.}[task.kind]
-                self.metrics["nurse_cost"] += {1: 1.5, 2: 8., 3: 100.}[task.kind]
+                self._charge_patient(task.patient, {1: 0.1, 2: 15., 3: 100.}[task.kind])
+                self._charge_unit(self.assignee(task), {1: 1.5, 2: 8., 3: 100.}[task.kind])
             self._log("Episode complete.")
-        p = self.metrics["patient_cost"] - before_p
-        n = self.metrics["nurse_cost"] - before_n
-        reward = -self.cfg.patient_weight*p-(1-self.cfg.patient_weight)*n
-        info = self._info()
-        info["entry_denied"] = denied
-        return self._observation(), float(reward), terminated, False, info
+        return denied
 
     def _observation(self):
-        tasks = np.zeros((MAX_TASKS, 9), dtype=np.int32)
+        tasks = np.zeros((MAX_TASKS, 11), dtype=np.int32)
         for i, task in enumerate(self.tasks):
             tasks[i] = [1, task.room, task.kind, task.release, task.deadline,
                         int(task.completed_at >= 0), max(0, task.completed_at+1),
-                        int(task.missed), task.owner]
+                        int(task.missed), task.owner, task.patient, int(self.requested(task))]
         patients = np.array([[*self.patients[r], max(0, self.awake_until[r]-self.t),
                               self.walk_indices[r], self.walk_starts[r],
                               max(0, self.care_awake_until[r]-self.t)] for r in range(6)], dtype=np.int32)
         return {"clock": np.array([self.t, int(self.quiet), int(self.relaxed_night)], dtype=np.int64),
+                "choices": np.array([*self.choices, UNIT_ACTIONS.index(self.unit)], dtype=np.int64),
                 "robot": np.array(self.robot, dtype=np.int64), "tasks": tasks,
                 "patients": patients, "nurses": np.array(self.nurses, dtype=np.int32),
                 "contract": np.array([int(self.meaning[1]), self.theta], dtype=np.float32)}
 
     def _info(self):
-        return {"metrics": dict(self.metrics), "whole_night_compliant": not self.violated,
+        return {"patient_costs": tuple(self.patient_costs), "unit_costs": tuple(self.unit_costs),
+                "patient_wakeups": tuple(self.patient_wakeups), "metrics": dict(self.metrics), "whole_night_compliant": not self.violated,
                 "meaning": self.meaning, "theta": self.theta, "relaxed_night": self.relaxed_night}
 
     def snapshot(self, label=None):
@@ -438,8 +566,11 @@ class HospitalWardEnv(gym.Env):
                 "meaning": self.meaning, "theta": self.theta, "relaxed_night": self.relaxed_night,
                 "robot": list(self.robot), "target_room": self.target_room,
                 "patients": [list(p) for p in self.patients], "nurses": [list(p) for p in self.nurses],
+                "quiet_scope": self.cfg.quiet_scope, "beds": self.beds, "preferences": self.cfg.routine_at_night,
+                "choices": self.choices, "unit": self.unit,
+                "costs": tuple(self.patient_costs), "wakeups": tuple(self.patient_wakeups),
                 "awake_until": list(self.awake_until), "metrics": dict(self.metrics),
-                "tasks": [asdict(task) for task in self.tasks], "logs": list(self.logs[-4:]),
+                "tasks": [dict(asdict(task), requested=self.requested(task)) for task in self.tasks], "logs": list(self.logs[-4:]),
                 "label": label or MEANINGS[self.meaning], "violated": self.violated}
 
     def render(self):
@@ -470,20 +601,20 @@ def dispatch_action(env, *, kinds=(1, 2)):
     """Transparent baseline controller: deadline-first visits and room bundling.
 
     kinds selects which requests may initiate a trip. Service still bundles.
-    Nurses handle fixed urgent assignments. Robot service may bundle an urgent
-    request if already in that room. This controller is a heuristic, not RL.
+    Urgent tasks always stay with the assigned nurse.
     """
     current_room = room_of(env.robot)
     yield_to = doorway_yield(env.robot, env.occupied())
     if yield_to is not None:
         delta = yield_to[0]-env.robot[0], yield_to[1]-env.robot[1]
         return next(action for action, change in DELTAS.items() if delta == change)
-    if current_room is not None and env.robot == service_point(current_room) and env.pending(current_room):
+    if (current_room is not None and env.robot == service_point(current_room)
+            and any(env.can_serve(t, 0) for t in env.pending(current_room))):
         env.target_room = current_room
         return SERVICE
     candidates = []
     for task in env.pending():
-        if task.kind == 3 or task.kind not in kinds:  # urgent staff workflow is fixed
+        if task.kind not in kinds or not env.can_serve(task, 0):
             continue
         if current_room != task.room and not env.entry_allowed(task.room):
             continue
@@ -491,8 +622,9 @@ def dispatch_action(env, *, kinds=(1, 2)):
             continue  # leave the doorway available for the responding nurse
         if current_room != task.room and any(room_of(nurse) == task.room for nurse in env.nurses):
             continue  # let staff exit before queuing at this room's doorway
-        patient = env.patients[task.room]
-        if current_room != task.room and room_of(patient) == task.room and patient != bed_point(task.room):
+        if current_room != task.room and any(
+                room_of(env.patients[i]) == task.room and env.patients[i] != env.beds[i]
+                for i in env.residents[task.room]):
             continue  # a patient already walking through this room has priority
         d = distance(env.robot, service_point(task.room))
         priority = (0, task.deadline, d, task.id) if task.kind == 2 else (1, d, task.release, task.id)
@@ -505,9 +637,8 @@ def dispatch_action(env, *, kinds=(1, 2)):
         goal, env.target_room = STATION, None
     if env.robot == goal:
         return WAIT
-    route = static_path(env.robot, goal)
-    if len(route) > 1 and route[1] in env.occupied():
-        route = shortest_path(env.robot, goal, env.occupied())
+    blocked = env.occupied()
+    route = shortest_path(env.robot, goal, blocked)
     if len(route) < 2:
         return WAIT
     dx, dy = route[1][0]-env.robot[0], route[1][1]-env.robot[1]
@@ -547,7 +678,10 @@ def render_snapshot(s):
     d.rounded_rectangle((18, 16, 1202, 784), radius=22, fill="white")
     d.text((40, 33), "THE NIGHT WARD", font=font(14, True), fill=teal)
     d.text((40, 58), "Hospital care, under a shared norm", font=font(29, True), fill=ink)
-    d.text((40, 101), "Six rooms  /  one service robot  /  two nurses  /  moving patients", font=font(15), fill=muted)
+    beds = [tuple(b) for b in s["beds"]]
+    rooms = sorted({room_of(b) for b in beds})
+    subtitle = f"{len(rooms)} rooms  /  six patients  /  one service robot  /  two nurses"
+    d.text((40, 101), subtitle, font=font(15), fill=muted)
     badge = "QUIET HOURS" if s["tick"] < s["quiet_end"] else "MORNING"
     d.rounded_rectangle((1003, 38, 1178, 76), radius=18, fill="#eef0fe" if badge == "QUIET HOURS" else "#fff2d7")
     d.text((1020, 48), badge, font=font(14, True), fill=purple if badge == "QUIET HOURS" else "#997222")
@@ -565,42 +699,62 @@ def render_snapshot(s):
             d.rectangle(box(x,y,x+1,y+1), outline="#d5dfe8")
     d.text((ox+3*tile, oy+6*tile+4), "WARD CORRIDOR", font=font(11, True), fill="#a3b2c1")
 
-    pending = [task for task in s["tasks"] if task["release"] <= s["tick"] and task["completed_at"] < 0]
-    for r, cx in enumerate(CENTERS):
+    pending = [task for task in s["tasks"] if task["requested"]]
+    for r in rooms:
+        cx = CENTERS[r]
+        residents = [i for i, bed in enumerate(beds) if room_of(bed) == r]
         top = 1 if r < 3 else 8
-        in_bed = tuple(s["patients"][r]) == bed_point(r)
-        sleeping = s["tick"] < s["quiet_end"] and s["awake_until"][r] <= s["tick"] and in_bed
-        fill = "#edf0fc" if sleeping else "#fff7e9"
         bounds = box(cx-2, top, cx+3, top+4)
-        d.rounded_rectangle(bounds, radius=9, fill=fill, outline="#b9c6d6", width=2)
-        if s["target_room"] == r:
-            d.rounded_rectangle(bounds, radius=9, outline=purple, width=3)
-        x0,y0,_,_ = bounds
-        status = "ASLEEP" if sleeping else ("WALKING" if not in_bed else "AWAKE")
-        d.text((x0+10,y0+8), f"P{r+1}  {status}", font=font(12,True), fill=ink)
-        # A real doorway is the only connected route through each room wall.
+        x0, y0, _, _ = bounds
+        target = s["target_room"] == r
+        d.rounded_rectangle(bounds, radius=9, fill="#f8faff",
+                            outline=purple if target else "#b9c6d6", width=3 if target else 2)
+        d.text((x0+10,y0+7), f"ROOM {r+1}", font=font(11,True), fill=ink)
         door_y = 5 if r < 3 else 8
-        d.line((ox+cx*tile+3, oy+door_y*tile, ox+(cx+1)*tile-3, oy+door_y*tile), fill="#99b2bd", width=6)
-        bx, by = xy(bed_point(r))
-        d.rounded_rectangle((bx-17,by-20,bx+17,by+22),radius=5,fill="#aebed7",outline="#8ca1bd")
-        d.rounded_rectangle((bx-12,by-15,bx+12,by-5),radius=3,fill="white")
-        d.rounded_rectangle((bx-13,by-2,bx+13,by+16),radius=3,fill="#8ea2c8")
-        if in_bed:
-            d.ellipse((bx-7,by-15,bx+7,by-1),fill="#edc7a7")
+        d.line((ox+cx*tile+3, oy+door_y*tile, ox+(cx+1)*tile-3, oy+door_y*tile),
+               fill="#99b2bd", width=6)
+        for i in residents:
+            bx, by = xy(beds[i])
+            in_bed = tuple(s["patients"][i]) == beds[i]
+            sleeping = s["tick"] < s["quiet_end"] and s["awake_until"][i] <= s["tick"] and in_bed
+            d.rounded_rectangle((bx-15,by-20,bx+15,by+20),radius=5,
+                                fill="#aebed7" if sleeping else "#f3ceb0")
+            d.rounded_rectangle((bx-12,by-16,bx+12,by-5),radius=3,fill="white")
+            if in_bed:
+                d.ellipse((bx-7,by-15,bx+7,by-1),fill="#edb997")
+                d.rounded_rectangle((bx-12,by,bx+12,by+16),radius=3,
+                                    fill="#839dca" if sleeping else "#d6956f")
+            d.text((bx,by+23), f"P{i+1}", anchor="mt", font=font(11,True), fill=ink)
             if sleeping:
-                d.text((bx-24,by-27), "z", font=font(12,True),fill=purple)
-        room_tasks = [task for task in pending if task["room"] == r]
-        counts = [(k, sum(task["kind"] == k for task in room_tasks)) for k in (1,2,3)]
-        chip_x, chip_y = x0+10, y0+111
-        for kind, count in counts:
-            if count:
-                color = {1:"#8c9db3",2:"#e4a12d",3:"#df6670"}[kind]
-                text = f"{('R','T','!')[kind-1]} {count}"
-                d.rounded_rectangle((chip_x,chip_y,chip_x+43,chip_y+20),radius=7,fill=color)
-                d.text((chip_x+7,chip_y+2),text,font=font(11,True),fill="white")
-                chip_x += 47
-        if not room_tasks:
-            d.text((x0+10,chip_y+2), "No requests due",font=font(10),fill=muted)
+                d.text((bx+8,by-26), "z", font=font(12,True), fill=purple)
+        room_tasks = [t for t in pending if t["room"] == r]
+        text = ""
+        # Keep the status clear of the one-cell doorway and service point.
+        if room_tasks:
+            labels = [f"{label} {sum(t['kind']==k for t in room_tasks)}"
+                      for k,label in [(1,"R"),(2,"T"),(3,"!")] if any(t["kind"]==k for t in room_tasks)]
+            text = "    ".join(labels)
+        d.text((x0+10, y0+(114 if r < 3 else 26)), text or "No requests",
+               font=font(11,True), fill=teal if room_tasks else muted)
+        if len(rooms) <= 3:
+            # The unused lower row displays each patient's own preferences.
+            bounds = box(cx-2.6, 8.2, cx+3.6, 12.5)
+            x, y = bounds[:2]
+            d.rounded_rectangle(bounds, radius=9, fill="white", outline="#d6e0ef")
+            d.text((x+12,y+10), f"ROOM {r+1}    /    NIGHT VISITS", font=font(11,True), fill=muted)
+            for j, i in enumerate(residents):
+                line = y + 34 + 38*j
+                willing = s["preferences"][i]
+                color = teal if willing else purple
+                d.text((x+12,line), f"P{i+1}", font=font(13,True), fill=ink)
+                d.text((x+44,line), "Routine OK" if willing else "Prefers sleep",
+                       font=font(12,True), fill=color)
+                d.text((x+44,line+16), f"Wakeups {s['wakeups'][i]}    Cost {s['costs'][i]:.2f}",
+                       font=font(11),fill=muted)
+                d.ellipse((x+194,line+4,x+203,line+13),fill=color)
+    if len(rooms) == 3:
+        d.text((55,617), "Blue beds: asleep     /     Amber beds: awake     /     Empty beds: walking",
+               font=font(12),fill=muted)
 
     sx,sy=xy(STATION)
     d.rounded_rectangle((sx-20,sy-17,sx+20,sy+17),radius=7,fill="#c3d1e0",outline="#9caec4")
@@ -623,7 +777,7 @@ def render_snapshot(s):
         d.text((x-4,y-7),letter,font=font(10,True),fill="white")
 
     for r,p in enumerate(s["patients"]):
-        if tuple(p) != bed_point(r):
+        if tuple(p) != beds[r]:
             person(p,"#c57488",str(r+1))
     for i,p in enumerate(s["nurses"]):
         person(p,teal if i == 0 else "#3f8dba","+")
@@ -637,7 +791,7 @@ def render_snapshot(s):
     d.ellipse((rx-3,ry-25,rx+3,ry-19),fill="#e4a12d")
 
     px=827
-    d.text((px,161),"ACTIVE CONTRACT",font=font(11,True),fill=muted)
+    d.text((px,161), "QUIET HOURS   /   " + ("ROBOT" if s["quiet_scope"] == "robot" else "ALL VISITS"), font=font(11,True),fill=muted)
     d.text((px,184),f"{s['meaning']}  /  {MEANINGS[s['meaning']]}",font=font(19,True),fill=ink)
     d.text((px,215),f"Whole-night requirement: {s['theta']:.0%}",font=font(13),fill=muted)
     mode="Relaxed night drawn" if s["relaxed_night"] else "Doorway shield active"
@@ -656,7 +810,7 @@ def render_snapshot(s):
     d.text((px,479),"OUTCOMES SO FAR",font=font(11,True),fill=muted)
     d.text((px,504),f"Patient cost   {m['patient_cost']:.1f}",font=font(16,True),fill=ink)
     d.text((px,534),f"Nursing cost  {m['nurse_cost']:.1f}",font=font(16,True),fill=ink)
-    d.text((px,565),"Lower costs are better.",font=font(12),fill=muted)
+    d.text((px,565),f"Roommate wakeups   {int(m['roommate_wakeups'])}",font=font(13,True),fill=purple)
     d.text((px,590),"Urgent requests: fixed staff response.",font=font(11),fill=muted)
     d.text((px,612),"R routine   T time-sensitive   ! urgent",font=font(10),fill=muted)
 

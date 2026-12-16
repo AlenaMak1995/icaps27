@@ -66,17 +66,29 @@ class BargainingSession:
 
 if __name__ == "__main__":
     # Host-side audit only. Do not include the table in either LLM's prompt.
-    session = BargainingSession(HospitalEvaluator(), alpha1=100, alpha2=65)
+    import argparse
+    from .hospital_2d import WardConfig
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--beds", type=int, choices=(1, 2, 3), default=2)
+    parser.add_argument("--scope", choices=("room", "robot"), default="room")
+    parser.add_argument("--alpha1", type=float, default=100.)
+    parser.add_argument("--alpha2", type=float, default=65.)
+    args = parser.parse_args()
+    cfg = WardConfig(patients_per_room=args.beds, quiet_scope=args.scope)
+    session = BargainingSession(HospitalEvaluator(cfg=cfg), alpha1=args.alpha1, alpha2=args.alpha2)
+    print(f"Beds per room {args.beds}, scope {args.scope}, caps {args.alpha1:g} and {args.alpha2:g}")
     patient = session.private_tool("patient")
     nurse = session.private_tool("nurse")
-    print("norm  theta   O1      O2      pair J1  pair J2  Pr(G)   decision")
+    print("norm  theta   O1      O2      pair J1  pair J2  Pr(G)   Wakes   decision")
     for offer in NORMS:
         p, n = patient(*offer), nurse(*offer)
         decision = session.finalize(*offer)
         pair = decision["pair"]
-        summary = ["-", "-", "-"]
+        summary = ["-"] * 4
         if pair:
-            summary = [*pair["costs"].values(), pair["checks"]["norm"][offer[0]]["probability"]]
+            summary = [*pair["costs"].values(), pair["checks"]["norm"][offer[0]]["probability"],
+                       pair["agents"]["roommate_wakeups"]]
         values = [p["minimum_cost"], n["minimum_cost"], *summary]
         row = " ".join(f"{v:7.3f}" if isinstance(v, float) else "      -" for v in values)
         print(f"{offer[0]}    {offer[1]:.2f} {row}   {decision['status']}")

@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import numpy as np
 from PIL import Image
-from .hospital_2d import (HospitalWardEnv, dispatch_action, run_episode, render_snapshot,
+from .hospital_2d import (WardConfig, HospitalWardEnv, dispatch_action, run_episode, render_snapshot,
                          WAIT,UP,DOWN,LEFT,RIGHT,SERVICE)
 
 
@@ -46,13 +46,13 @@ def write_video(records,destination,fps=16):
     return destination
 
 
-def watch(meaning,theta,seed,manual=False):
+def watch(meaning,theta,seed,manual=False,cfg=None):
     import matplotlib.pyplot as plt
     if manual:
         # Reserve these keys for environment actions, including S/Space.
         for setting in ("keymap.save","keymap.back","keymap.forward"):
             plt.rcParams[setting]=[]
-    env=HospitalWardEnv(meaning,theta,render_mode="human")
+    env=HospitalWardEnv(meaning,theta,cfg,render_mode="human")
     env.reset(seed=seed)
     env.render()
     if manual:
@@ -79,15 +79,18 @@ def main():
     parser.add_argument("--meaning",choices=("m0","m1","m2"),default="m1")
     parser.add_argument("--theta",type=float,default=1.)
     parser.add_argument("--seed",type=int,default=7)
+    parser.add_argument("--beds", type=int, choices=(1, 2, 3), default=2)
+    parser.add_argument("--scope", choices=("room", "robot"), default="room")
     parser.add_argument("--human",action="store_true",help="Open a live simulation window")
     parser.add_argument("--manual",action="store_true",help="Use keyboard actions in a live window")
     parser.add_argument("--video",default=None,help="Export an MP4")
     parser.add_argument("--png",default=None,help="Export the step-100 frame")
     args=parser.parse_args()
+    cfg = WardConfig(patients_per_room=args.beds, quiet_scope=args.scope)
     if args.human or args.manual:
-        watch(args.meaning,args.theta,args.seed,args.manual)
+        watch(args.meaning,args.theta,args.seed,args.manual,cfg)
         return
-    summary,records=run_episode(args.meaning,args.theta,args.seed,record=True)
+    summary,records=run_episode(args.meaning,args.theta,args.seed,cfg,record=True)
     print(summary)
     if args.video:
         print(write_video(records,args.video))

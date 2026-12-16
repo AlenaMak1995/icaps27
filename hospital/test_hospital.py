@@ -50,7 +50,8 @@ class WardChecks(unittest.TestCase):
         env.tasks.append(CareTask(14,0,2,0,30))
         env.step(SERVICE)
         self.assertEqual(env.metrics["completed"],2)
-        self.assertFalse(env.pending(0))
+        # P2 did not request routine care. Only P1's two tasks were bundled.
+        self.assertEqual([t.patient for t in env.pending(0)], [1])
 
     def test_navigation_no_overlap_or_teleportation(self):
         for meaning in MEANINGS:
