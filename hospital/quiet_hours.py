@@ -1,4 +1,7 @@
-"""Private offer checks for two negotiators sharing a fixed robot controller."""
+"""Baseline offer checks for two negotiators sharing a fixed robot controller.
+
+Use hospital.bargaining.BargainingSession for the PLTL-constrained LP.
+"""
 from functools import lru_cache
 from math import isfinite
 from numbers import Real

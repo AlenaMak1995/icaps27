@@ -218,13 +218,14 @@ class HospitalWardEnv(gym.Env):
         return [task for task in self.tasks if task.pending(self.t)
                 and (room is None or task.room == room)]
 
-    def exception_holds(self, room):
+    def exception_holds(self, room, meaning=None):
+        meaning = self.meaning if meaning is None else meaning
         due = self.pending(room)
         if any(task.kind == 3 for task in due):
             return True
-        if self.meaning == "m0":
+        if meaning == "m0":
             return bool(due)
-        if self.meaning == "m1":
+        if meaning == "m1":
             return any(task.kind == 2 and task.deadline < self.cfg.quiet_end for task in due)
         return False
 
@@ -465,9 +466,10 @@ class HospitalWardEnv(gym.Env):
         self._figure = self._artist = None
 
 
-def dispatch_action(env):
+def dispatch_action(env, *, kinds=(1, 2)):
     """Transparent baseline controller: deadline-first visits and room bundling.
 
+    kinds selects which requests may initiate a trip. Service still bundles.
     Nurses handle fixed urgent assignments. Robot service may bundle an urgent
     request if already in that room. This controller is a heuristic, not RL.
     """
@@ -481,7 +483,7 @@ def dispatch_action(env):
         return SERVICE
     candidates = []
     for task in env.pending():
-        if task.kind == 3:  # protected staff workflow, independent of contract
+        if task.kind == 3 or task.kind not in kinds:  # urgent staff workflow is fixed
             continue
         if current_room != task.room and not env.entry_allowed(task.room):
             continue
